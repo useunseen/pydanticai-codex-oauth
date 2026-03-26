@@ -1,0 +1,6 @@
+.venv/
+.codex-pydanticai/
+__pycache__/
+*.pyc
+dist/
+.pytest_cache/
