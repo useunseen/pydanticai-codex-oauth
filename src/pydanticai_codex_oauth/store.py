@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
@@ -30,6 +31,8 @@ class AuthStore:
 
 STORE_ENV_VAR = "PYDANTICAI_CODEX_OAUTH_HOME"
 DEFAULT_STORE_DIRNAME = ".pydanticai-codex-oauth"
+STORE_DIR_MODE = 0o700
+STORE_FILE_MODE = 0o600
 T = TypeVar("T")
 
 
@@ -58,7 +61,10 @@ def get_auth_lock_path(store_dir: Path | None = None) -> Path:
 
 def ensure_store_dir(store_dir: Path | None = None) -> Path:
     resolved = resolve_store_dir(store_dir)
-    resolved.mkdir(parents=True, exist_ok=True)
+    resolved.mkdir(parents=True, exist_ok=True, mode=STORE_DIR_MODE)
+    current_mode = stat.S_IMODE(resolved.stat().st_mode)
+    if current_mode != STORE_DIR_MODE:
+        resolved.chmod(STORE_DIR_MODE)
     return resolved
 
 
@@ -95,7 +101,11 @@ def save_store(store: AuthStore, store_dir: Path | None = None) -> None:
         "profiles": {profile_id: asdict(credential) for profile_id, credential in store.profiles.items()},
         "current_profile_id": store.current_profile_id,
     }
-    store_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    serialized = json.dumps(payload, indent=2) + "\n"
+    fd = os.open(store_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, STORE_FILE_MODE)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(serialized)
+    store_path.chmod(STORE_FILE_MODE)
 
 
 def with_store_lock(fn, store_dir: Path | None = None):

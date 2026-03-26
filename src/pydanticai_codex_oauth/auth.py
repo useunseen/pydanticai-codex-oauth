@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 import webbrowser
@@ -51,11 +52,11 @@ class AuthorizationFlow:
 
 @dataclass
 class LocalOAuthServer:
-    server: http.server.ThreadingHTTPServer
+    servers: list[http.server.ThreadingHTTPServer]
     event: threading.Event
     code: str | None = None
     error: str | None = None
-    thread: threading.Thread | None = None
+    threads: list[threading.Thread] | None = None
 
 
 def _decode_jwt_payload(access_token: str) -> dict[str, Any] | None:
@@ -149,16 +150,52 @@ def _oauth_error_html(message: str) -> bytes:
     ).encode("utf-8")
 
 
+def _get_redirect_listener_target() -> tuple[str, int, str]:
+    parsed = urlparse(REDIRECT_URI)
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"Redirect URI is missing a host: {REDIRECT_URI}")
+    if parsed.port is not None:
+        port = parsed.port
+    elif parsed.scheme == "https":
+        port = 443
+    else:
+        port = 80
+    path = parsed.path or "/"
+    return host, port, path
+
+
+def _resolve_listener_addresses(
+    host: str, port: int
+) -> list[tuple[int, tuple[str, int] | tuple[str, int, int, int]]]:
+    try:
+        resolved = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return []
+
+    addresses: list[tuple[int, tuple[str, int] | tuple[str, int, int, int]]] = []
+    seen: set[tuple[int, tuple[str, int] | tuple[str, int, int, int]]] = set()
+    for family, _, _, _, sockaddr in resolved:
+        candidate = (family, sockaddr)
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        addresses.append(candidate)
+    return addresses
+
+
 def _start_local_oauth_server(state: str) -> LocalOAuthServer | None:
+    bind_host, bind_port, callback_path = _get_redirect_listener_target()
     oauth_server = LocalOAuthServer(
-        server=None,  # type: ignore[arg-type]
+        servers=[],
         event=threading.Event(),
+        threads=[],
     )
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if parsed.path != "/auth/callback":
+            if parsed.path != callback_path:
                 self.send_response(404)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
@@ -197,24 +234,35 @@ def _start_local_oauth_server(state: str) -> LocalOAuthServer | None:
         def log_message(self, format: str, *args: object) -> None:  # noqa: A003
             return
 
-    try:
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 1455), Handler)
-    except OSError:
-        return None
+    for family, sockaddr in _resolve_listener_addresses(bind_host, bind_port):
+        server_class = type(
+            f"OAuthCallbackServer_{family}",
+            (http.server.ThreadingHTTPServer,),
+            {"address_family": family},
+        )
+        try:
+            server = server_class(sockaddr, Handler)
+        except OSError:
+            continue
+        oauth_server.servers.append(server)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        oauth_server.threads.append(thread)
 
-    oauth_server.server = server
-    oauth_server.thread = threading.Thread(target=server.serve_forever, daemon=True)
-    oauth_server.thread.start()
+    if not oauth_server.servers:
+        return None
     return oauth_server
 
 
 def _stop_local_oauth_server(oauth_server: LocalOAuthServer | None) -> None:
     if oauth_server is None:
         return
-    oauth_server.server.shutdown()
-    oauth_server.server.server_close()
-    if oauth_server.thread is not None:
-        oauth_server.thread.join(timeout=1)
+    for server in oauth_server.servers:
+        server.shutdown()
+        server.server_close()
+    if oauth_server.threads is not None:
+        for thread in oauth_server.threads:
+            thread.join(timeout=1)
 
 
 def _prompt_non_empty(message: str) -> str:
@@ -270,13 +318,10 @@ async def login_with_oauth(*, remote: bool = False, store_dir: Path | None = Non
             raise ValueError("Missing authorization code.")
         credential = await _exchange_authorization_code(code, flow.verifier)
     else:
-        print(f"Opening browser: {flow.url}")
-        webbrowser.open(flow.url)
-        print(f"Waiting for callback on {REDIRECT_URI} ...")
         oauth_server = _start_local_oauth_server(flow.state)
         try:
             if oauth_server is None:
-                print("Port 1455 is already in use. Falling back to manual paste mode.")
+                print(f"Unable to start local callback listener on {REDIRECT_URI}. Falling back to manual paste mode.")
                 manual_input = _prompt_non_empty("Paste the authorization code or full redirect URL:")
                 code, input_state = _parse_authorization_input(manual_input)
                 if input_state and input_state != flow.state:
@@ -285,6 +330,9 @@ async def login_with_oauth(*, remote: bool = False, store_dir: Path | None = Non
                     raise ValueError("Missing authorization code.")
                 credential = await _exchange_authorization_code(code, flow.verifier)
             else:
+                print(f"Opening browser: {flow.url}")
+                webbrowser.open(flow.url)
+                print(f"Waiting for callback on {REDIRECT_URI} ...")
                 completed = oauth_server.event.wait(timeout=CALLBACK_TIMEOUT_SECONDS)
                 if not completed:
                     print("Callback did not complete in time. Falling back to manual paste mode.")
